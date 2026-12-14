@@ -85,6 +85,16 @@
     :unreach)
   nil)
 
+;; :timeout bounds the connect itself (on Windows it used to block for the
+;; OS connect timeout, about 21 s)
+(deftest socket-failure.4
+  (let ((start (get-internal-real-time)))
+    (with-caught-conditions (socket-error nil)
+      (socket-connect +non-existing-host+ 80 :timeout 1))
+    (< (- (get-internal-real-time) start)
+       (* 3 internal-time-units-per-second)))
+  t)
+
 ;; let's hope c-l.net doesn't move soon, or that people start to
 ;; test usocket like crazy..
 (deftest socket-connect.1
