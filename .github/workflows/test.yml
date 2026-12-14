@@ -1,0 +1,17 @@
+name: test
+
+# Fork CI: Rove tests for the SBCL connect fix (usocket#148).
+on:
+  push:
+    branches: [cl-stack]
+  pull_request:
+    branches: [cl-stack]
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      system: usocket-test/connect
+      # Windows: no non-blocking connect path, a refused SYN is retried (~2 s).
+      os-json: '["ubuntu-latest","macos-latest"]'
