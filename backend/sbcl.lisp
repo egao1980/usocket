@@ -364,8 +364,13 @@ happen. Use with care."
 
 ;; determine if a socket condition indicates operation is in progress
 (defun %socket-operation-condition-in-progress-p (condition)
-  #+sbcl  ;; sbcl defines this condition (also for Windows?)
-  (typep condition 'sb-bsd-sockets:operation-in-progress) ;; errno 36
+  #+sbcl  ;; sbcl defines this condition
+  (or (typep condition 'sb-bsd-sockets:operation-in-progress) ;; errno 36
+      ;; Windows: a non-blocking connect fails with WSAEWOULDBLOCK, which
+      ;; SB-BSD-SOCKETS maps to INTERRUPTED-ERROR ("EINTR", #106)
+      #+win32
+      (and (typep condition 'sb-bsd-sockets:socket-error)
+           (eql (sb-bsd-sockets::socket-error-errno condition) 10035)))
   ;;
   #+(or ecl mkcl clasp) ; MKCL *might* work, no idea about clasp
   ;; we might expect sb-bsd-sockets in ECL to translate errno to BSD, but it does not.
@@ -404,14 +409,67 @@ happen. Use with care."
       (sb-bsd-sockets:socket-error "connect" errno)))
   nil)
 
+;; Windows: wait for a non-blocking connect with select(). A connect that
+;; succeeds shows in the write set, one that fails in the except set, and
+;; SO_ERROR holds the reason (e.g. WSAECONNREFUSED). Signals that error,
+;; or TIMEOUT-ERROR after SECONDS; returns once the socket is connected.
+#+(and sbcl win32)
+(defun %sbcl-win32-wait-for-connect (socket seconds)
+  (let ((handle (sb-bsd-sockets:socket-file-descriptor socket))
+        (end (+ (get-internal-real-time)
+                (ceiling (* seconds internal-time-units-per-second)))))
+    ;; fd_set is { u_int fd_count; SOCKET fd_array[]; }: as SOCKET-sized
+    ;; words (little endian, padded) that is {1, handle}.
+    (sb-alien:with-alien ((wfds (sb-alien:array (sb-alien:unsigned #+64-bit 64 #-64-bit 32) 2))
+                          (efds (sb-alien:array (sb-alien:unsigned #+64-bit 64 #-64-bit 32) 2))
+                          (tv (sb-alien:array (sb-alien:signed 32) 2)) ; timeval
+                          (err (sb-alien:signed 32))
+                          (len (sb-alien:signed 32)))
+      (loop
+        (let ((left (- end (get-internal-real-time))))
+          (when (<= left 0)
+            (error 'timeout-error))
+          ;; wait in slices of at most 0.1 s so the thread stays interruptible
+          (let ((usec (min 100000 (ceiling (* left 1000000)
+                                           internal-time-units-per-second))))
+            (setf (sb-alien:deref wfds 0) 1 (sb-alien:deref wfds 1) handle
+                  (sb-alien:deref efds 0) 1 (sb-alien:deref efds 1) handle
+                  (sb-alien:deref tv 0) 0 (sb-alien:deref tv 1) usec)
+            (let ((n (sb-alien:alien-funcall
+                      (sb-alien:extern-alien "select"
+                                             (function sb-alien:int sb-alien:int
+                                                       sb-sys:system-area-pointer
+                                                       sb-sys:system-area-pointer
+                                                       sb-sys:system-area-pointer
+                                                       sb-sys:system-area-pointer))
+                      0 (sb-sys:int-sap 0)
+                      (sb-alien:alien-sap wfds) (sb-alien:alien-sap efds)
+                      (sb-alien:alien-sap tv))))
+              (cond ((minusp n) (sb-bsd-sockets:socket-error "select"))
+                    ((plusp n) (return)))))))
+      ;; done: SO_ERROR (SOL_SOCKET #xffff, SO_ERROR #x1007) says how
+      (setf err 0 len 4)
+      (when (minusp (sb-alien:alien-funcall
+                     (sb-alien:extern-alien "getsockopt"
+                                            (function sb-alien:int
+                                                      (sb-alien:unsigned #+64-bit 64 #-64-bit 32)
+                                                      sb-alien:int sb-alien:int
+                                                      sb-sys:system-area-pointer
+                                                      sb-sys:system-area-pointer))
+                     handle #xffff #x1007
+                     (sb-alien:alien-sap (sb-alien:addr err))
+                     (sb-alien:alien-sap (sb-alien:addr len))))
+        (sb-bsd-sockets:socket-error "getsockopt"))
+      (unless (zerop err)
+        (sb-bsd-sockets:socket-error "connect" err))))
+  nil)
+
 
 ;; enable the new non-blocking socket method
 (defparameter *socket-connect-nonblock-wait*
   ;; trust SBCL errno to be handled correctly in SB-BSD-SOCKETS on all platforms
-  ;; ..except Windows: "EINTR (A non-blocking socket operation could not be completed immediately.)" (#106)
-  #+(and sbcl win32)
-  nil
-  #+(and sbcl (not win32))
+  ;; (Windows: WSAEWOULDBLOCK is taken as in progress, select() waits, #106)
+  #+sbcl
   t
   ;; trust that errno is done correctly above - how are BSD flavors marked in *features*?
   #+(and (or ecl mkcl) (or darwin linux openbsd freebsd netbsd bsd))
@@ -520,6 +578,8 @@ happen. Use with care."
                               (when (and (not retval) err)
                                 (when (not (%socket-operation-condition-in-progress-p err))
                                   (error err)))))
+                          #+(and sbcl win32)
+                          (%sbcl-win32-wait-for-connect socket conn-timeout*)
                           ;; then loop/sleep until ready
                           (loop
                               ;; start with very short wait time

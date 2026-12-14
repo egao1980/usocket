@@ -12,27 +12,50 @@
     (prog1 (usocket:get-local-port socket)
       (usocket:socket-close socket))))
 
-(defun connect-error (port timeout)
-  "The condition type SOCKET-CONNECT signals for PORT and the seconds it took."
+(defun connect-error (port timeout &optional (host "127.0.0.1"))
+  "The condition type SOCKET-CONNECT signals for HOST:PORT and the seconds it took."
   (let ((start (get-internal-real-time)))
-    (values (handler-case
-                (let ((socket (usocket:socket-connect "127.0.0.1" port
-                                                      :timeout timeout)))
-                  (usocket:socket-close socket)
-                  :connected)
-              (usocket:socket-error (e) (type-of e)))
-            (/ (- (get-internal-real-time) start)
-               internal-time-units-per-second))))
+    (multiple-value-bind (type seconds)
+        (values (handler-case
+                    (let ((socket (usocket:socket-connect host port
+                                                          :timeout timeout)))
+                      (usocket:socket-close socket)
+                      :connected)
+                  (usocket:socket-error (e) (type-of e)))
+                (float (/ (- (get-internal-real-time) start)
+                          internal-time-units-per-second)))
+      (format t "~&;; connect ~A:~A :timeout ~A -> ~S in ~,3F s~%"
+              host port timeout type seconds)
+      (values type seconds))))
+
+(defparameter *refused-seconds*
+  #+(or windows win32) 3
+  #-(or windows win32) 1
+  "Upper bound for a refused loopback connect. Windows retries the SYN
+after a RST, so a refusal takes about 2 s there.")
 
 (deftest refused-without-timeout
   (multiple-value-bind (type seconds) (connect-error (closed-port) nil)
     (ok (eq type 'usocket:connection-refused-error))
-    (ok (< seconds 1))))
+    (ok (< seconds *refused-seconds*))))
 
 (deftest refused-with-timeout
   (multiple-value-bind (type seconds) (connect-error (closed-port) 5)
     (ok (eq type 'usocket:connection-refused-error))
-    (ok (< seconds 1) "well under the 5 s timeout")))
+    (ok (< seconds *refused-seconds*) "well under the 5 s timeout")))
+
+(deftest refused-short-timeout
+  ;; Windows: the 1 s timeout ends the connect before the ~2 s refusal.
+  (multiple-value-bind (type seconds) (connect-error (closed-port) 1)
+    (ok (member type '(usocket:connection-refused-error usocket:timeout-error)))
+    (ok (< seconds 1.5) ":timeout 1 holds")))
+
+(deftest unreachable-host-honours-timeout
+  ;; 10.255.255.1 drops the SYN on most networks (timeout-error); an
+  ;; offline machine fails at once. Either way :timeout bounds the wait.
+  (multiple-value-bind (type seconds) (connect-error 80 1 "10.255.255.1")
+    (ok (not (eq type :connected)))
+    (ok (< seconds 2) ":timeout 1 holds")))
 
 (deftest connect-with-timeout-still-works
   (let* ((listener (usocket:socket-listen "127.0.0.1" 0))
