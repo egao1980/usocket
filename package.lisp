@@ -139,4 +139,7 @@
 
              ;; added in 0.8.8
              #:get-host-name
+             #:make-stream-socket
+             #:make-stream-server-socket
+             #:make-datagram-socket
              ))
