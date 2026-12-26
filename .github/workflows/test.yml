@@ -7,10 +7,16 @@ on:
   pull_request:
     branches: [cl-stack]
   workflow_dispatch:
+    inputs:
+      os-json:
+        description: Runner labels (JSON array)
+        required: false
+        type: string
+        default: ""
 
 jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
     with:
       system: usocket-test/connect
-      os-json: '["ubuntu-latest","macos-latest","windows-latest"]'
+      os-json: ${{ inputs.os-json || '["ubuntu-latest","macos-latest","windows-latest"]' }}
