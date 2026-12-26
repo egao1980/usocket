@@ -804,7 +804,20 @@ happen. Use with care."
 #+sbcl
 (defmethod socket-shutdown ((usocket stream-usocket) direction)
   (with-mapped-conditions (usocket)
-    (sb-bsd-sockets::socket-shutdown (socket usocket) :direction direction)))
+    (sb-bsd-sockets::socket-shutdown (socket usocket) :direction direction)
+    ;; Windows: shutdown() does not end a read that is already waiting in
+    ;; another thread, as it does on Unix.  Cancelled, that read is tried
+    ;; again and fails on the shut-down socket.
+    #+win32
+    (unless (eq direction :output)
+      (sb-alien:alien-funcall
+       (sb-alien:extern-alien "CancelIoEx"
+                              (function sb-alien:int
+                                        (sb-alien:unsigned #+64-bit 64 #-64-bit 32)
+                                        sb-sys:system-area-pointer))
+       (sb-bsd-sockets:socket-file-descriptor (socket usocket))
+       (sb-sys:int-sap 0)))
+    nil))
 
 #+(or ecl mkcl)
 (defmethod socket-shutdown ((usocket stream-usocket) direction)
