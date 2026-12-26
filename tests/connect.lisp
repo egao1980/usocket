@@ -98,3 +98,28 @@ after a RST, so a refusal takes about 2 s there.")
            (ok (not (listen-refused-p "127.0.0.1" port)) "the port is free"))
       (uiop:terminate-process child :urgent t)
       (uiop:wait-process child))))
+
+#+sbcl
+(deftest shutdown-ends-a-blocked-read
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address nil
+                                                        :element-type '(unsigned-byte 8)))
+         (client (usocket:socket-connect "127.0.0.1" (usocket:get-local-port listener)
+                                         :element-type '(unsigned-byte 8)))
+         (server (usocket:socket-accept listener))
+         (reader (sb-thread:make-thread
+                  (lambda ()
+                    (handler-case (read-byte (usocket:socket-stream server) nil :eof)
+                      (error () :error)))))
+         (result nil))
+    (unwind-protect
+         (progn
+           (sleep 0.3)
+           (ok (sb-thread:thread-alive-p reader) "the reader waits")
+           (usocket:socket-shutdown server :io)
+           (setf result (sb-thread:join-thread reader :default :blocked :timeout 5))
+           (ok (member result '(:eof :error))
+               (format nil "the read ends ~S" result)))
+      (usocket:socket-close client)
+      (ignore-errors (sb-thread:join-thread reader :default nil :timeout 5))
+      (usocket:socket-close server)
+      (usocket:socket-close listener))))
