@@ -464,6 +464,22 @@ happen. Use with care."
         (sb-bsd-sockets:socket-error "connect" err))))
   nil)
 
+;; Windows: a new socket handle is inheritable; a child process
+;; (CreateProcess with bInheritHandles) then keeps a closed listener's port
+;; bound, and a closed connection open, for as long as it lives.
+#+(and sbcl win32)
+(defun %sbcl-win32-no-inherit (socket)
+  ;; HANDLE_FLAG_INHERIT is 1
+  (when (zerop (sb-alien:alien-funcall
+                (sb-alien:extern-alien "SetHandleInformation"
+                                       (function sb-alien:int
+                                                 (sb-alien:unsigned #+64-bit 64 #-64-bit 32)
+                                                 (sb-alien:unsigned 32)
+                                                 (sb-alien:unsigned 32)))
+                (sb-bsd-sockets:socket-file-descriptor socket) 1 0))
+    (sb-bsd-sockets:socket-error "SetHandleInformation"))
+  socket)
+
 
 ;; enable the new non-blocking socket method
 (defparameter *socket-connect-nonblock-wait*
@@ -546,6 +562,8 @@ happen. Use with care."
 
     (unwind-protect
          (progn
+           #+(and sbcl win32)
+           (%sbcl-win32-no-inherit socket)
            (ecase protocol
              (:stream
               ;; If make a real socket stream before the socket is
@@ -672,6 +690,24 @@ happen. Use with care."
         (sb-bsd-sockets:socket-close socket #-mkcl :abort #-mkcl t)))
     usocket))
 
+;; Windows: without SO_EXCLUSIVEADDRUSE a wildcard listener binds over one
+;; on a specific address (and the reverse), and nothing is signalled.
+#+(and sbcl win32)
+(defun %sbcl-win32-exclusive-address (socket)
+  ;; SOL_SOCKET #xffff, SO_EXCLUSIVEADDRUSE = ~SO_REUSEADDR = -5
+  (sb-alien:with-alien ((on (sb-alien:signed 32) 1))
+    (when (minusp (sb-alien:alien-funcall
+                   (sb-alien:extern-alien "setsockopt"
+                                          (function sb-alien:int
+                                                    (sb-alien:unsigned #+64-bit 64 #-64-bit 32)
+                                                    sb-alien:int sb-alien:int
+                                                    sb-sys:system-area-pointer
+                                                    sb-alien:int))
+                   (sb-bsd-sockets:socket-file-descriptor socket) #xffff -5
+                   (sb-alien:alien-sap (sb-alien:addr on)) 4))
+      (sb-bsd-sockets:socket-error "setsockopt")))
+  socket)
+
 (defun socket-listen-internal
                           (host &key port reuseaddress
                            (reuse-address nil reuse-address-supplied-p)
@@ -704,6 +740,11 @@ happen. Use with care."
     (handler-case
         (with-mapped-conditions (nil host)
           (setf (sb-bsd-sockets:sockopt-reuse-address sock) reuseaddress)
+          #+(and sbcl win32)
+          (progn
+            (%sbcl-win32-no-inherit sock)
+            (unless reuseaddress
+              (%sbcl-win32-exclusive-address sock)))
           (apply #'sb-bsd-sockets:socket-bind (cons sock bind-args))
           (sb-bsd-sockets:socket-listen sock backlog)
           (make-stream-server-socket sock :element-type element-type))
@@ -724,6 +765,8 @@ happen. Use with care."
   (with-mapped-conditions (usocket)
     (let ((socket (sb-bsd-sockets:socket-accept (socket usocket))))
       (when socket
+        #+(and sbcl win32)
+        (%sbcl-win32-no-inherit socket)
         (prog1
           (make-stream-socket
            :socket socket

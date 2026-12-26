@@ -66,3 +66,35 @@ after a RST, so a refusal takes about 2 s there.")
                 (ok (= port (usocket:get-peer-port socket)))
              (usocket:socket-close socket)))
       (usocket:socket-close listener))))
+
+(defun listen-refused-p (host port)
+  "True when a second listener on HOST:PORT is refused."
+  (handler-case
+      (progn (usocket:socket-close (usocket:socket-listen host port :reuse-address nil))
+        nil)
+    (error () t)))
+
+(deftest listener-owns-its-port
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address nil))
+         (port (usocket:get-local-port listener)))
+    (unwind-protect
+         (progn
+           (ok (listen-refused-p "127.0.0.1" port) "same address")
+           (ok (listen-refused-p "0.0.0.0" port) "wildcard over a specific address"))
+      (usocket:socket-close listener))
+    (ok (not (listen-refused-p "127.0.0.1" port)) "free after the close")))
+
+(deftest child-does-not-keep-the-port
+  (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address nil))
+         (port (usocket:get-local-port listener))
+         (child (uiop:launch-program (if (uiop:os-windows-p)
+                                         '("ping" "-n" "15" "127.0.0.1")
+                                         '("sleep" "15"))
+                                     :output nil)))
+    (usocket:socket-close listener)
+    (unwind-protect
+         (progn
+           (ok (uiop:process-alive-p child) "the child runs")
+           (ok (not (listen-refused-p "127.0.0.1" port)) "the port is free"))
+      (uiop:terminate-process child :urgent t)
+      (uiop:wait-process child))))
